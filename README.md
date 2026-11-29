@@ -2,6 +2,8 @@
 
 Load a 3D object (STEP, IGES, STL, OBJ, PLY or GLB) and draw it as a grid of orthographic hidden-line views, then export the sheet as PNG or plotter-ready SVG.
 
+**▶ Try it live: [hyphae-splice.github.io/ortho-grid](https://hyphae-splice.github.io/ortho-grid/)**. Nothing to install, and your files stay in your browser.
+
 ## Run it
 
 The page loads a WebAssembly STEP reader from its own folder, so serve the folder over HTTP rather than opening the file directly:
