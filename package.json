@@ -1,0 +1,17 @@
+{
+  "name": "ortho-grid",
+  "version": "3.0.0",
+  "private": true,
+  "description": "Draw a 3D model as a grid of hidden-line views, with plotter-ready SVG export.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "serve": "python3 -m http.server 8000",
+    "test": "node tools/smoke-test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.0",
+    "puppeteer-core": "^24.0.0"
+  }
+}

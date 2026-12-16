@@ -29,4 +29,3 @@ libraries in vendor/ keep their own licences:
 - three-mesh-bvh 0.8.3 (vendor/three-mesh-bvh): MIT, see vendor/three-mesh-bvh/LICENSE.txt
 - occt-import-js 0.0.23 and Open CASCADE Technology (vendor/occt): LGPL-2.1,
   see vendor/occt/license.occt-import-js.txt and vendor/occt/license.occt.txt
-- IBM Plex Sans (vendor/fonts): SIL Open Font License 1.1, see vendor/fonts/OFL.txt

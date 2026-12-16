@@ -60,6 +60,51 @@ export function uniqueDirs(P, syms) {
   return chosen;
 }
 
+/**
+ * Evenly spread 3D orientations (tumbling), folded by the object's symmetries.
+ * Farthest-point sampling over a pool of random rotations, where two orientations count as the same
+ * if an object symmetry maps one onto the other (and, with mirrors on, if one is the mirror image).
+ * tumbleDeg limits how far the object's up axis may turn away from facing the viewer (180 = anything).
+ * Returns Matrix4 rotations V (world -> view).
+ */
+export function uniqueRotations(P, model, up, mirror, tumbleDeg, seed = 1) {
+  const U = up === 'z' ? [1, 0, 0, 0, 0, 1, 0, -1, 0] : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const mul = (A, B) => { const C = new Array(9); for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) C[r * 3 + c] = A[r * 3] * B[c] + A[r * 3 + 1] * B[3 + c] + A[r * 3 + 2] * B[6 + c]; return C; };
+  const UT = [U[0], U[3], U[6], U[1], U[4], U[7], U[2], U[5], U[8]];
+  const ws = model.syms.map(s => ({g: mul(mul(U, s.g), UT), det: s.det}));
+  const proper = ws.filter(s => s.det > 0).map(s => s.g), improper = mirror ? ws.filter(s => s.det < 0).map(s => s.g) : [];
+  const H = [-1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const cosT = Math.cos(Math.min(180, Math.max(1, tumbleDeg)) * DEG) - 1e-9;
+  const M = Math.min(14000, Math.max(30 * P, 5000)), F = new Float64Array(M * 9), rnd = mulberry(seed * 104729);
+  let m = 0;
+  const push = R => { if (R[7] < cosT) return; F.set(R, m * 9); m++; };    // R[7] = z of the object's up axis in view space
+  push([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  const q = new THREE.Quaternion(), M4 = new THREE.Matrix4();
+  for (let guard = 0; m < M && guard < M * 60; guard++) {
+    const u1 = rnd(), u2 = rnd(), u3 = rnd();
+    q.set(Math.sqrt(1 - u1) * Math.sin(2 * Math.PI * u2), Math.sqrt(1 - u1) * Math.cos(2 * Math.PI * u2), Math.sqrt(u1) * Math.sin(2 * Math.PI * u3), Math.sqrt(u1) * Math.cos(2 * Math.PI * u3));
+    const e = M4.makeRotationFromQuaternion(q).elements;
+    push([e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]]);
+  }
+  const md = new Float64Array(m).fill(Infinity), chosen = [];
+  const take = i => {
+    chosen.push(i);
+    const C = Array.from(F.subarray(i * 9, i * 9 + 9));
+    const eq = proper.map(g => mul(C, g)).concat(improper.map(s => mul(mul(H, C), s)));
+    for (const E of eq) for (let j = 0; j < m; j++) {
+      const o = j * 9;
+      const v = (3 - (F[o] * E[0] + F[o + 1] * E[1] + F[o + 2] * E[2] + F[o + 3] * E[3] + F[o + 4] * E[4] + F[o + 5] * E[5] + F[o + 6] * E[6] + F[o + 7] * E[7] + F[o + 8] * E[8])) / 4;
+      if (v < md[j]) md[j] = v;
+    }
+  };
+  take(0);
+  while (chosen.length < P) {
+    let bj = 0; for (let j = 1; j < m; j++) if (md[j] > md[bj]) bj = j;
+    if (md[bj] < 1e-6) break; take(bj);
+  }
+  return chosen.map(i => { const R = F.subarray(i * 9, i * 9 + 9); return new THREE.Matrix4().set(R[0], R[1], R[2], 0, R[3], R[4], R[5], 0, R[6], R[7], R[8], 0, 0, 0, 0, 1); });
+}
+
 export const ENG_VIEWS = {
   third: [{name: 'TOP', el: 90, az: 0, r: 0, c: 0}, {name: 'ISOMETRIC', el: 35.264, az: 45, r: 0, c: 1, iso: true},
           {name: 'FRONT', el: 0, az: 0, r: 1, c: 0}, {name: 'RIGHT SIDE', el: 0, az: 90, r: 1, c: 1}],
@@ -71,6 +116,12 @@ export const ENG_VIEWS = {
 export function candidates(S, model) {
   const R = S.rows, C = S.cols, N = R * C, out = [], base = baseView(S.el, S.az);
   if (S.mode === 'eng') return ENG_VIEWS[S.angle].map(t => ({v: baseView(t.el, t.az), label: t.name, r: t.r, c: t.c, eng: t}));
+  if (S.mode === 'tumble') {
+    const P = S.repeats === 'off' ? N : Math.min(Math.ceil(N * 1.4) + 8, 900);
+    const mirror = S.repeats !== 'off' && S.mirror;
+    const model2 = S.repeats === 'off' ? {syms: [{g: [1, 0, 0, 0, 1, 0, 0, 0, 1], det: 1}]} : model;
+    return uniqueRotations(P, model2, S.up, mirror, S.tumble, S.seed).map(v => ({v, label: describe(v).label}));
+  }
   if (S.mode === 'unique') {
     const P = S.repeats === 'off' ? N : Math.min(Math.ceil(N * 1.5) + 8, 900);
     const syms = S.repeats === 'off' ? [[1, 0, 0, 0, 1, 0, 0, 0, 1]] : worldSyms(model, S.up, S.mirror);
@@ -136,7 +187,7 @@ export function sigDist(a, b, flip) {
  * Arrange tiles on the grid so neighbouring views look alike (simulated annealing over swaps).
  * tiles: array with .m (Matrix4 incl. up fix) and .sig. Returns a new order (array of tiles).
  */
-export function arrangeSmooth(tiles, cols, modelSyms, seed = 1) {
+export function arrangeSmooth(tiles, cols, modelSyms, seed = 1, w = {sig: 1, rot: 0.6}, restarts = 1) {
   const K = tiles.length; if (K < 3) return tiles.slice();
   const rows = Math.ceil(K / cols), proper = modelSyms.filter(s => s.det > 0).map(s => s.g);
   // pairwise dissimilarity: how different the drawings look, plus how far apart the views are
@@ -153,10 +204,11 @@ export function arrangeSmooth(tiles, cols, modelSyms, seed = 1) {
       }
       best = Math.min(best, Math.acos(Math.max(-1, Math.min(1, (tr - 1) / 2))) / Math.PI);
     }
-    D[i * K + j] = D[j * K + i] = sigDist(tiles[i].sig, tiles[j].sig) + 0.6 * best;
+    D[i * K + j] = D[j * K + i] = w.sig * sigDist(tiles[i].sig, tiles[j].sig) + w.rot * best;
   }
-  const at = new Int32Array(rows * cols).fill(-1);
+  let at = new Int32Array(rows * cols).fill(-1);
   for (let i = 0; i < K; i++) at[i] = i;
+  const start = at.slice();
   const nb = cell => { const r = Math.floor(cell / cols), c = cell % cols, out = [];
     for (const [dr, dc, w] of [[0, 1, 1], [0, -1, 1], [1, 0, 1], [-1, 0, 1], [1, 1, .5], [1, -1, .5], [-1, 1, .5], [-1, -1, .5]]) {
       const rr = r + dr, cc = c + dc; if (rr >= 0 && rr < rows && cc >= 0 && cc < cols && rr * cols + cc < K) out.push(rr * cols + cc, w);
@@ -164,7 +216,11 @@ export function arrangeSmooth(tiles, cols, modelSyms, seed = 1) {
   const NB = Array.from({length: K}, (_, i) => nb(i));
   const local = (cell, idx, skip) => { let s = 0; const n = NB[cell]; for (let k = 0; k < n.length; k += 2) { if (n[k] === skip) continue; s += n[k + 1] * D[idx * K + at[n[k]]]; } return s; };
   let mean = 0; for (let i = 0; i < K * K; i++) mean += D[i]; mean /= K * K;
-  const rnd = mulberry(seed * 7919), iters = Math.min(1500000, 3000 * K);
+  const energy = () => { let e = 0; for (let c = 0; c < K; c++) e += local(c, at[c], -1); return e; };
+  let best = null, bestE = Infinity;
+  for (let run = 0; run < restarts; run++) {
+  at = start.slice();
+  const rnd = mulberry((seed + run * 31) * 7919), iters = Math.min(1500000, 3000 * K);
   let T = mean * 0.25;
   const cool = Math.pow(0.002 / 0.25, 1 / iters);
   for (let it = 0; it < iters; it++, T *= cool) {
@@ -180,7 +236,9 @@ export function arrangeSmooth(tiles, cols, modelSyms, seed = 1) {
     const dE = after - before;
     if (dE > 0 && rnd() >= Math.exp(-dE / T)) { at[a] = ia; at[b] = ib; }
   }
-  return Array.from({length: K}, (_, i) => tiles[at[i]]);
+  const e = energy(); if (e < bestE) { bestE = e; best = at.slice(); }
+  }
+  return Array.from({length: K}, (_, i) => tiles[best[i]]);
 }
 
 /** Starting order for unique views: rows run top views to bottom views, each sweeping around. */

@@ -24,9 +24,11 @@ const shot = (name, full) => page.screenshot({path: out + name + '.png', ...(ful
 const log = (...a) => console.log(...a);
 
 await page.goto(BASE, {waitUntil: 'load'});
-log('default (unique, smooth):', await done()); await shot('01-unique-smooth');
-await set('arrange', 'elevation'); log('unique by elevation:', await done()); await shot('02-unique-elevation');
-await set('arrange', 'smooth');
+log('default (tumbling wave):', await done(), '| engine:', await page.evaluate(() => window.__ortho.engine.mode)); await shot('01-tumble-wave');
+await set('tumble', 90); log('tumble range 90°:', await done()); await shot('01b-tumble-90');
+await set('tumble', 180); await set('style', 'mono'); await set('mode', 'unique'); log('unique, mono pens:', await done()); await shot('02-unique-mono');
+await set('arrange', 'elevation'); log('unique by elevation:', await done());
+await set('arrange', 'smooth'); await set('style', 'reference');
 await set('mode', 'eng'); log('engineering sheet:', await done()); await shot('03-eng-third');
 await set('angle', 'first'); log('engineering first angle:', await done()); await shot('04-eng-first');
 await set('sample', 'bracket'); await page.evaluate(() => { const s = document.getElementById('sample'); s.value = 'bracket'; s.dispatchEvent(new Event('change')); });
@@ -55,10 +57,13 @@ await shot('11-custom');
 await page.evaluate(() => window.__ortho.undo()); log('after undo:', await done(), '| cells:', await page.evaluate(() => window.__ortho.cells.filter(Boolean).length));
 
 // plotter SVG
-await set('hidden', 'dotted'); await set('bake', true);
+await set('hidden', 'dotted'); await set('bake', false);
 const svg = await page.evaluate(() => window.__ortho.svgNow());
 fs.writeFileSync(out + 'plot.svg', svg);
 log('svg:', (svg.length / 1024).toFixed(0) + ' KB |', await page.$eval('#exportNote', e => e.textContent));
+
+const layers = [...svg.matchAll(/inkscape:label="([^"]+)"[^>]*stroke="([^"]+)"/g)].map(m => m[1] + ' ' + m[2]);
+log('svg layers:', layers.join(' | '));
 
 // STEP file with real CAD edges
 const step = process.argv[2];
@@ -69,6 +74,9 @@ if (step) {
   log('STEP sheet:', await done(), '|', await page.$eval('#info', e => e.textContent)); await shot('12-step-eng');
   await set('mode', 'unique'); await set('rows', 6); await set('cols', 8); log('STEP unique:', await done()); await shot('13-step-unique');
 }
+// single-threaded fallback: ?dev loads the unbundled sources, where workers can't start
+await page.goto(BASE + '?dev', {waitUntil: 'load'});
+log('dev / fallback:', await done(), '| engine:', await page.evaluate(() => window.__ortho.engine.mode));
 log('external requests:', external.length ? external : 'none');
 log('errors:', errors.length ? errors : 'none');
 await browser.close();

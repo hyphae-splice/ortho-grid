@@ -1,10 +1,6 @@
 // Model loading and topology: welding, winding repair, edge classes, smooth normals, symmetry.
 import * as THREE from 'three';
-import {MeshBVH} from 'three-mesh-bvh';
-import {STLLoader} from 'three/addons/loaders/STLLoader.js';
-import {OBJLoader} from 'three/addons/loaders/OBJLoader.js';
-import {PLYLoader} from 'three/addons/loaders/PLYLoader.js';
-import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+// file readers and the ray-tracing library load on demand, so the first view doesn't wait for them
 
 const DEG = Math.PI / 180;
 
@@ -103,11 +99,6 @@ export function buildModel({soup, normals = null, faceIds = null, name, units = 
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geom.setIndex(new THREE.BufferAttribute(tris, 1));
-  // the BVH reorders its own index buffer, so it gets a separate geometry
-  const bvhGeom = new THREE.BufferGeometry();
-  bvhGeom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  bvhGeom.setIndex(new THREE.BufferAttribute(tris.slice(), 1));
-  const bvh = new MeshBVH(bvhGeom);
 
   const model = {
     name, units, pos, nV, tris, nT, fn, fa, brep, srcN, vStart, vTris,
@@ -115,7 +106,7 @@ export function buildModel({soup, normals = null, faceIds = null, name, units = 
     cls: new Uint8Array(ea.length), cornerN: new Float32Array(nT * 9),
     size: [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]],
     half: [(mx[0] - mn[0]) / 2 / r, (mx[1] - mn[1]) / 2 / r, (mx[2] - mn[2]) / 2 / r],
-    geom, bvh, faces: brep ? new Set(brep).size : 0
+    geom, bvh: null, faces: brep ? new Set(brep).size : 0
   };
   // typical triangle size, used to ignore a curved surface occluding its own outline
   let el = 0, ne = 0;
@@ -162,6 +153,28 @@ export function classify(m, creaseDeg, showTangent) {
   }
 }
 
+/** What a background worker needs to draw the model. */
+export const serialize = m => ({name: m.name, units: m.units, pos: m.pos, nV: m.nV, tris: m.tris, nT: m.nT,
+  ea: m.ea, eb: m.eb, cls: m.cls, cornerN: m.cornerN, avgEdge: m.avgEdge});
+/** Rebuild a drawable model from serialize() output (inside a worker). */
+export function hydrate(d) {
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(d.pos, 3));
+  geom.setIndex(new THREE.BufferAttribute(d.tris, 1));
+  return {...d, geom, bvh: null};
+}
+/** Build the ray-tracing structure for exact hidden lines, loading the library the first time. */
+export function ensureBVH(m) {
+  if (!m.bvhP) m.bvhP = import('three-mesh-bvh').then(({MeshBVH}) => {
+    // the BVH reorders its own index buffer, so it gets a separate geometry
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(m.pos, 3));
+    g.setIndex(new THREE.BufferAttribute(m.tris.slice(), 1));
+    m.bvh = new MeshBVH(g);
+  });
+  return m.bvhP;
+}
+
 /** Axis swaps and flips (signed permutation matrices, row-major) that map the vertex set onto itself. */
 function detectSyms(m) {
   const n = m.nV, cell = 4e-3, key = (x, y, z) => ((x + 600) * 1200 + (y + 600)) * 1200 + (z + 600);
@@ -195,6 +208,8 @@ export function soupOf(geoms) {
 const box = (sx, sy, sz, x, y, z) => new THREE.BoxGeometry(sx, sy, sz).translate(x, y, z);
 const cyl = (r, h, x, y, z, seg = 24) => new THREE.CylinderGeometry(r, r, h, seg).translate(x, y, z);
 export const SAMPLES = {
+  square: () => { const g = [box(1, .075, 1, 0, .8125, 0)];
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) g.push(box(.13, .775, .13, sx * .435, .3875, sz * .435)); return g; },
   table: () => { const g = [box(1.4, .08, .9, 0, .74, 0)];
     for (const sx of [-1, 1]) for (const sz of [-1, 1]) g.push(box(.08, .7, .08, sx * .62, .35, sz * .37)); return g; },
   chair: () => { const g = [box(.5, .05, .5, 0, .45, 0)];
@@ -218,27 +233,37 @@ function soupFromObject(obj) {
   return soupOf(geoms);
 }
 let occtP = null;
-function getOcct(base) {
+/**
+ * Load the STEP/IGES reader. Called early (when someone reaches for "Open"), so the 3 MB download and the
+ * compile overlap with picking a file. The WebAssembly is compiled while it streams in.
+ */
+export function getOcct(base, v = '') {
   if (!occtP) occtP = new Promise((res, rej) => {
-    const s = document.createElement('script'); s.src = base + 'occt-import-js.js';
+    const s = document.createElement('script'); s.src = base + 'occt-import-js.js' + v;
     s.onload = res; s.onerror = () => rej(new Error('The STEP reader could not be loaded in this view.'));
     document.head.appendChild(s);
-  }).then(() => fetch(base + 'occt-import-js.wasm')).then(r => { if (!r.ok) throw new Error('STEP reader missing'); return r.arrayBuffer(); })
-    .then(b => window.occtimportjs({wasmBinary: b}))
-    .catch(e => { occtP = null; throw e; });
+  }).then(() => window.occtimportjs({
+    instantiateWasm(imports, done) {
+      const url = base + 'occt-import-js.wasm' + v;
+      WebAssembly.instantiateStreaming(fetch(url), imports)
+        .catch(() => fetch(url).then(r => { if (!r.ok) throw new Error('STEP reader missing'); return r.arrayBuffer(); }).then(b => WebAssembly.instantiate(b, imports)))
+        .then(r => done(r.instance, r.module));
+      return {};
+    }
+  })).catch(e => { occtP = null; throw e; });
   return occtP;
 }
 export const isCAD = name => /\.(step|stp|iges|igs)$/i.test(name);
 
 /** Read a user file into buildModel input. */
-export async function readFile(f, occtBase) {
+export async function readFile(f, occtBase, v = '') {
   const ext = f.name.split('.').pop().toLowerCase(), buf = await f.arrayBuffer();
-  if (ext === 'stl') return {soup: soupOf([new STLLoader().parse(buf)]), name: f.name};
-  if (ext === 'ply') return {soup: soupOf([new PLYLoader().parse(buf)]), name: f.name};
-  if (ext === 'obj') return {soup: soupFromObject(new OBJLoader().parse(new TextDecoder().decode(buf))), name: f.name};
-  if (ext === 'glb' || ext === 'gltf') return {soup: soupFromObject((await new GLTFLoader().parseAsync(buf, '')).scene), name: f.name};
+  if (ext === 'stl') { const {STLLoader} = await import('three/addons/loaders/STLLoader.js'); return {soup: soupOf([new STLLoader().parse(buf)]), name: f.name}; }
+  if (ext === 'ply') { const {PLYLoader} = await import('three/addons/loaders/PLYLoader.js'); return {soup: soupOf([new PLYLoader().parse(buf)]), name: f.name}; }
+  if (ext === 'obj') { const {OBJLoader} = await import('three/addons/loaders/OBJLoader.js'); return {soup: soupFromObject(new OBJLoader().parse(new TextDecoder().decode(buf))), name: f.name}; }
+  if (ext === 'glb' || ext === 'gltf') { const {GLTFLoader} = await import('three/addons/loaders/GLTFLoader.js'); return {soup: soupFromObject((await new GLTFLoader().parseAsync(buf, '')).scene), name: f.name}; }
   if (!isCAD(f.name)) throw new Error('Unsupported file type .' + ext);
-  const occt = await getOcct(occtBase);
+  const occt = await getOcct(occtBase, v);
   const params = {linearUnit: 'millimeter', linearDeflectionType: 'bounding_box_ratio', linearDeflection: 0.0008, angularDeflection: 0.2};
   const res = ext.startsWith('st') ? occt.ReadStepFile(new Uint8Array(buf), params) : occt.ReadIgesFile(new Uint8Array(buf), params);
   if (!res.success || !res.meshes.length) throw new Error('This CAD file could not be tessellated.');

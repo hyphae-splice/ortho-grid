@@ -2,6 +2,12 @@
 // title block, projection symbol and overall dimensions.
 import {joinSegments, orderPaths, travel, bakeDashes, pathD} from './plot.js';
 
+/** hidden lines plot over visible ones only on grids; on an engineering sheet visible lines must win */
+const onTop = S => S.onTop && S.mode !== 'eng';
+
+/** the interface's utilitarian system font, also used for lettering on the sheet */
+export const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+
 /** Layout in sheet units for a sheet W wide. */
 export function layout(W, S) {
   if (S.mode === 'eng') {
@@ -24,7 +30,7 @@ export function cellAt(L, x, y) {
 /** Text and line work around the views: labels, border, title block, dimensions. */
 export function annotations(L, S, model, cells) {
   const lines = [], texts = [], pen = L.pen;
-  const T = (x, y, str, size, o = {}) => texts.push({x, y, str, size, anchor: o.anchor || 'middle', weight: o.weight || 500, alpha: o.alpha ?? 1});
+  const T = (x, y, str, size, o = {}) => texts.push({x, y, str, size, anchor: o.anchor || 'middle', weight: o.weight || 400, alpha: o.alpha ?? 1});
   const ln = (x0, y0, x1, y1) => lines.push(x0, y0, x1, y1);
   if (!L.eng) {
     if (L.lab) cells.forEach((t, i) => { if (t) { const [x, y] = cellCenter(L, Math.floor(i / L.cols), i % L.cols); T(x, y + L.cell * (.5 + L.lab * .45), t.label, L.cell * .085, {alpha: .7}); } });
@@ -86,31 +92,35 @@ function strokeSegs(c, arr, x, y, h) {
   for (let i = 0; i < arr.length; i += 4) { c.moveTo(x + arr[i] * h, y - arr[i + 1] * h); c.lineTo(x + arr[i + 2] * h, y - arr[i + 3] * h); }
   c.stroke();
 }
+/** hidden-line pen style: dots are a round-capped dash pattern sized by the dot controls */
 export function hiddenStyle(S, pen) {
-  if (S.hidden === 'dotted') return {w: pen * 1.05, cap: 'round', dash: [0.001, pen * 2.8], alpha: 1};
-  if (S.hidden === 'dashed') return {w: pen * .75, cap: 'butt', dash: [pen * 4, pen * 2.6], alpha: 1};
-  return {w: pen * .8, cap: 'round', dash: [], alpha: .28};
+  if (S.hidden === 'dotted') return {w: S.dotSize * pen, cap: 'round', dash: [0.001, S.dotGap * pen], alpha: 1};
+  if (S.hidden === 'dashed') return {w: pen * .8, cap: 'butt', dash: [pen * 4, pen * 2.6], alpha: 1};
+  return {w: pen * .8, cap: 'round', dash: [], alpha: .3};
+}
+function drawHidden(c, L, S, t, x, y) {
+  if (S.hidden === 'off' || !t.hid.length) return;
+  const hs = hiddenStyle(S, L.pen); c.save();
+  c.strokeStyle = S.inkHidden; c.lineWidth = hs.w; c.lineCap = hs.cap; c.setLineDash(hs.dash); c.globalAlpha = hs.alpha;
+  strokeSegs(c, t.hid, x, y, L.half); c.restore();
 }
 export function drawTile(c, L, S, t, r, col, clear = true) {
   const [x, y] = cellCenter(L, r, col);
   if (clear) { c.fillStyle = S.paper; c.fillRect(x - L.cell / 2, y - L.cell / 2, L.cell, L.pitch); }
   if (!t || !t.done) return;
   const pen = L.pen;
-  c.strokeStyle = S.ink; c.lineJoin = 'round';
-  if (t.hatch?.length) { c.save(); c.lineWidth = pen * .55; c.lineCap = 'butt'; c.globalAlpha = .85; strokeSegs(c, t.hatch, x, y, L.half); c.restore(); }
-  if (S.hidden !== 'off' && t.hid.length) {
-    const hs = hiddenStyle(S, pen); c.save();
-    c.lineWidth = hs.w; c.lineCap = hs.cap; c.setLineDash(hs.dash); c.globalAlpha = hs.alpha;
-    strokeSegs(c, t.hid, x, y, L.half); c.restore();
-  }
-  c.lineWidth = pen; c.lineCap = 'round'; c.setLineDash([]);
+  c.lineJoin = 'round';
+  if (t.hatch?.length) { c.save(); c.strokeStyle = S.ink; c.lineWidth = pen * .55; c.lineCap = 'butt'; c.globalAlpha = .85; strokeSegs(c, t.hatch, x, y, L.half); c.restore(); }
+  if (!onTop(S)) drawHidden(c, L, S, t, x, y);
+  c.strokeStyle = S.ink; c.lineWidth = pen; c.lineCap = 'round'; c.setLineDash([]);
   strokeSegs(c, t.vis, x, y, L.half);
+  if (onTop(S)) drawHidden(c, L, S, t, x, y);
 }
 export function drawAnnotations(c, L, S, ann) {
   c.save(); c.strokeStyle = S.ink; c.fillStyle = S.ink; c.lineWidth = L.pen * (L.eng ? .8 : 1); c.lineCap = 'round';
   c.beginPath(); for (let i = 0; i < ann.lines.length; i += 4) { c.moveTo(ann.lines[i], ann.lines[i + 1]); c.lineTo(ann.lines[i + 2], ann.lines[i + 3]); } c.stroke();
   for (const t of ann.texts) {
-    c.globalAlpha = t.alpha; c.font = t.weight + ' ' + t.size + 'px "IBM Plex Sans", sans-serif';
+    c.globalAlpha = t.alpha; c.font = t.weight + ' ' + t.size + 'px ' + FONT;
     c.textAlign = t.anchor === 'middle' ? 'center' : t.anchor === 'end' ? 'right' : 'left'; c.textBaseline = 'middle';
     c.fillText(t.str, t.x, t.y);
   }
@@ -126,47 +136,55 @@ export function drawSheet(c, L, S, cells, model) {
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 /**
  * Layered, path-optimised SVG. Returns {svg, stats}.
- * Layers follow the AxiDraw/Inkscape convention (numbered layer names = pen order).
+ * Layers follow the AxiDraw/Inkscape convention (numbered layer names = pen order). With "hidden on top",
+ * the hidden-line pen plots after the visible pen, as in the reference plots.
  */
 export function buildSVG(W, S, cells, model) {
   const L = layout(W, S), f = v => +v.toFixed(2), pen = L.pen;
+  const place = (t, i) => cellCenter(L, t.r ?? Math.floor(i / L.cols), t.c ?? i % L.cols);
   const gather = key => {
     const segs = [];
     cells.forEach((t, i) => {
       if (!t || !t.done || !t[key]) return;
-      const [x, y] = cellCenter(L, t.r ?? Math.floor(i / L.cols), t.c ?? i % L.cols), a = t[key];
+      const [x, y] = place(t, i), a = t[key];
       for (let k = 0; k < a.length; k += 4) segs.push(x + a[k] * L.half, y - a[k + 1] * L.half, x + a[k + 2] * L.half, y - a[k + 3] * L.half);
     });
     return segs;
   };
   const stats = {segments: 0, paths: 0, before: 0, after: 0};
   const optimise = segs => {
-    stats.segments += segs.length / 4;
     const raw = []; for (let i = 0; i < segs.length; i += 4) raw.push([segs[i], segs[i + 1], segs[i + 2], segs[i + 3]]);
     stats.before += travel(raw);
     const paths = orderPaths(joinSegments(segs, W * 1e-6 + 1e-4));
-    stats.after += travel(paths); stats.paths += paths.length;
+    stats.after += travel(paths); stats.paths += paths.length; stats.segments += raw.length;
     return paths;
   };
-  const vis = optimise(gather('vis'));
-  let hid = S.hidden !== 'off' ? optimise(gather('hid')) : [];
-  const hatch = optimise(gather('hatch'));
+  const vis = optimise(gather('vis')), hatch = optimise(gather('hatch'));
+  // hidden lines: joined paths with the pen's dot or dash pattern, or cut into real strokes for plotters
+  let hidD = '', hidAttr = '';
+  if (S.hidden !== 'off') {
+    const hs = hiddenStyle(S, pen);
+    let hid = optimise(gather('hid'));
+    if (S.bake && S.hidden !== 'faint') {
+      hid = S.hidden === 'dotted' ? bakeDashes(hid, Math.max(0.2, hs.w * .15), S.dotGap * pen) : bakeDashes(hid, pen * 4, pen * 2.6);
+      hidAttr = 'stroke-width="' + f(hs.w) + '" stroke-linecap="' + hs.cap + '"';
+    } else {
+      hidAttr = 'stroke-width="' + f(hs.w) + '" stroke-linecap="' + hs.cap + '"' +
+        (S.hidden === 'dotted' ? ' stroke-dasharray="0 ' + f(S.dotGap * pen) + '"' : S.hidden === 'dashed' ? ' stroke-dasharray="' + f(pen * 4) + ' ' + f(pen * 2.6) + '"' : ' stroke-opacity="0.3"');
+    }
+    hidD = pathD(hid, f);
+  }
   const ann = annotations(L, S, model, cells), annPaths = ann.lines.length ? optimise(ann.lines) : [];
-  const hs = hiddenStyle(S, pen);
-  let hidAttr;
-  if (S.bake && S.hidden !== 'off' && S.hidden !== 'faint') {
-    hid = S.hidden === 'dotted' ? bakeDashes(hid, pen * .35, pen * 2.8) : bakeDashes(hid, pen * 4, pen * 2.6);
-    hidAttr = 'stroke-width="' + f(hs.w) + '" stroke-linecap="round"';
-  } else hidAttr = 'stroke-width="' + f(hs.w) + '" stroke-linecap="' + hs.cap + '"' + (hs.dash.length ? ' stroke-dasharray="' + (S.hidden === 'dotted' ? '0 ' + f(pen * 2.8) : f(pen * 4) + ' ' + f(pen * 2.6)) + '"' : '') + (hs.alpha < 1 ? ' stroke-opacity="' + hs.alpha + '"' : '');
-  const layer = (n, label, attrs, d) => d ? '<g inkscape:groupmode="layer" id="layer' + n + '" inkscape:label="' + n + ' ' + label + '" fill="none" stroke="' + esc(S.ink) + '" stroke-linejoin="round" ' + attrs + '><path d="' + d + '"/></g>\n' : '';
+  const layer = (n, label, ink, attrs, d) => d ? '<g inkscape:groupmode="layer" id="layer' + n + '" inkscape:label="' + n + ' ' + label + '" fill="none" stroke="' + esc(ink) + '" stroke-linejoin="round" ' + attrs + '><path d="' + d + '"/></g>\n' : '';
+  const visL = layer(onTop(S) ? 1 : 2, 'visible', S.ink, 'stroke-width="' + f(pen) + '" stroke-linecap="round"', pathD(vis, f));
+  const hidL = layer(onTop(S) ? 2 : 1, 'hidden', S.inkHidden, hidAttr, hidD);
   const texts = ann.texts.map(t => '<text x="' + f(t.x) + '" y="' + f(t.y) + '" font-size="' + f(t.size) + '" font-weight="' + t.weight + '" text-anchor="' + t.anchor + '"' + (t.alpha < 1 ? ' fill-opacity="' + t.alpha + '"' : '') + '>' + esc(t.str) + '</text>').join('');
   const svg = '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="' + W + '" height="' + L.H + '" viewBox="0 0 ' + W + ' ' + L.H + '">\n' +
     '<rect width="100%" height="100%" fill="' + esc(S.paper) + '"/>\n' +
-    layer(1, 'visible', 'stroke-width="' + f(pen) + '" stroke-linecap="round"', pathD(vis, f)) +
-    layer(2, 'hidden', hidAttr, pathD(hid, f)) +
-    layer(3, 'hatching', 'stroke-width="' + f(pen * .55) + '" stroke-linecap="butt"', pathD(hatch, f)) +
-    layer(4, 'annotations', 'stroke-width="' + f(pen * .8) + '" stroke-linecap="round"', pathD(annPaths, f)) +
-    (texts ? '<g inkscape:groupmode="layer" id="layer5" inkscape:label="5 text" fill="' + esc(S.ink) + '" font-family="IBM Plex Sans, sans-serif" dominant-baseline="middle">' + texts + '</g>\n' : '') +
+    (onTop(S) ? visL + hidL : hidL + visL) +
+    layer(3, 'hatching', S.ink, 'stroke-width="' + f(pen * .55) + '" stroke-linecap="butt"', pathD(hatch, f)) +
+    layer(4, 'annotations', S.ink, 'stroke-width="' + f(pen * .8) + '" stroke-linecap="round"', pathD(annPaths, f)) +
+    (texts ? '<g inkscape:groupmode="layer" id="layer5" inkscape:label="5 text" fill="' + esc(S.ink) + '" font-family="Helvetica, Arial, sans-serif" dominant-baseline="middle">' + texts + '</g>\n' : '') +
     '</svg>\n';
   return {svg, stats};
 }

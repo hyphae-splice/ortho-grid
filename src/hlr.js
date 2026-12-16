@@ -61,8 +61,8 @@ void main(){
 }`;
 
 export class HLR {
-  constructor() {
-    this.renderer = new THREE.WebGLRenderer({antialias: false, alpha: false});
+  constructor(canvas) {
+    this.renderer = new THREE.WebGLRenderer({canvas, antialias: false, alpha: false, powerPreference: 'high-performance'});
     this.renderer.setPixelRatio(1);
     this.scene = new THREE.Scene();
     this.mat = new THREE.ShaderMaterial({
@@ -75,6 +75,7 @@ export class HLR {
     this.ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 3, 7); this.ortho.position.set(0, 0, 5); this.ortho.updateMatrixWorld();
     this.persp = new THREE.PerspectiveCamera(40, 1, 0.1, 10);
     this.rts = new Map(); this.ray = new THREE.Ray();
+    this.ok = !!this.renderer.getContext();
     this.size = 0;
   }
   setModel(model) {
@@ -82,58 +83,88 @@ export class HLR {
     this.X = new Float32Array(model.nV); this.Y = new Float32Array(model.nV); this.Z = new Float32Array(model.nV);
     this.G = new Float32Array(model.nT * 3);
   }
-  target(R) {
-    let t = this.rts.get(R);
+  target(A) {
+    let t = this.rts.get(A);
     if (!t) {
-      t = {rt: new THREE.WebGLRenderTarget(R, R, {type: THREE.UnsignedByteType, format: THREE.RGBAFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true}),
-        depth: new Uint8Array(R * R * 4), shade: new Uint8Array(R * R * 4)};
-      this.rts.set(R, t);
+      t = {rt: new THREE.WebGLRenderTarget(A, A, {type: THREE.UnsignedByteType, format: THREE.RGBAFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true}),
+        depth: new Uint8Array(A * A * 4), shade: new Uint8Array(A * A * 4)};
+      this.rts.set(A, t);
     }
-    if (this.size < R) { this.renderer.setSize(R, R, false); this.size = R; }
     return t;
   }
-  /** render depth (mode 0) or shading (mode 1) of the view into a pixel buffer */
-  render(view, R, mode) {
-    const T = this.target(R), p = view.proj, u = this.mat.uniforms;
-    u.uRot.value.copy(view.m); u.uMode.value = mode;
+  setupView(view) {
+    const p = view.proj, u = this.mat.uniforms;
+    u.uRot.value.copy(view.m);
     u.uPersp.value = p.type === 'persp' ? 1 : 0; u.uD.value = p.D || 5;
     if (p.type === 'oblique') u.uW.value.set(p.k * p.ca, p.k * p.sa, 1); else u.uW.value.set(0, 0, 1);
     const mw = this.mesh.matrixWorld.copy(view.m);
     if (p.type === 'oblique') mw.premultiply(new THREE.Matrix4().set(1, 0, -p.k * p.ca, 0, 0, 1, -p.k * p.sa, 0, 0, 0, 1, 0, 0, 0, 0, 1));
     this.mesh.matrix.copy(mw);
-    let cam;
     if (p.type === 'persp') {
-      cam = this.persp; const n = p.D - 1.6, f = p.D + 1.6, s = n / p.D;
+      const cam = this.persp, n = p.D - 1.6, f = p.D + 1.6, s = n / p.D;
       cam.position.set(0, 0, p.D); cam.updateMatrixWorld();
       cam.projectionMatrix.makePerspective((view.cx - view.h) * s, (view.cx + view.h) * s, (view.cy + view.h) * s, (view.cy - view.h) * s, n, f);
       cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
-    } else {
-      cam = this.ortho;
-      cam.left = view.cx - view.h; cam.right = view.cx + view.h; cam.top = view.cy + view.h; cam.bottom = view.cy - view.h;
-      cam.updateProjectionMatrix();
+      return cam;
     }
-    this.renderer.setRenderTarget(T.rt);
-    this.renderer.setViewport(0, 0, R, R);
-    if (mode === 0) this.renderer.setClearColor(0xffffff, 1); else this.renderer.setClearColor(0x000000, 1);
-    this.renderer.clear(); this.renderer.render(this.scene, cam);
-    const buf = mode === 0 ? T.depth : T.shade;
-    this.renderer.readRenderTargetPixels(T.rt, 0, 0, R, R, buf);
-    this.renderer.setRenderTarget(null);
-    return buf;
+    const cam = this.ortho;
+    cam.left = view.cx - view.h; cam.right = view.cx + view.h; cam.top = view.cy + view.h; cam.bottom = view.cy - view.h;
+    cam.updateProjectionMatrix();
+    return cam;
   }
+  /**
+   * Render many views side by side into one atlas and read it back once (mode 0 depth, 1 shading).
+   * Returns {buf, g, A}: view i occupies the R x R block at column i % g, row floor(i / g).
+   */
+  renderAtlas(views, R, mode) {
+    const g = Math.ceil(Math.sqrt(views.length)), A = g * R, T = this.target(A), rt = T.rt, r = this.renderer;
+    this.mat.uniforms.uMode.value = mode;
+    rt.scissorTest = false; rt.viewport.set(0, 0, A, A); rt.scissor.set(0, 0, A, A);
+    r.setRenderTarget(rt);
+    r.setClearColor(mode === 0 ? 0xffffff : 0x000000, 1); r.clear();
+    views.forEach((v, i) => {
+      const x = (i % g) * R, y = Math.floor(i / g) * R;
+      rt.viewport.set(x, y, R, R); rt.scissor.set(x, y, R, R); rt.scissorTest = true;
+      r.setRenderTarget(rt);
+      r.render(this.scene, this.setupView(v));
+    });
+    rt.scissorTest = false;
+    const buf = mode === 0 ? T.depth : T.shade;
+    r.readRenderTargetPixels(rt, 0, 0, A, A, buf);
+    r.setRenderTarget(null);
+    return {buf, g, A};
+  }
+  /** largest batch whose atlas stays within a 2048 px square */
+  batchSize(R) { const g = Math.max(1, Math.floor(Math.min(2048, this.renderer.capabilities.maxTextureSize) / R)); return g * g; }
+
+  /** Extract many views; batches share GPU passes and readbacks. */
+  extractBatch(views, opts) {
+    const out = [], B = this.batchSize(opts.R);
+    for (let s = 0; s < views.length; s += B) {
+      const part = views.slice(s, s + B), R = opts.R;
+      const D = this.renderAtlas(part, R, 0);
+      const Sh = opts.hatch && opts.hatch !== 'off' ? this.renderAtlas(part, R, 1) : null;
+      part.forEach((v, i) => {
+        const ox = (i % D.g) * R, oy = Math.floor(i / D.g) * R;
+        out.push(this.lines(v, opts, {buf: D.buf, ox, oy, stride: D.A}, Sh && {buf: Sh.buf, ox, oy, stride: Sh.A}));
+      });
+    }
+    return out;
+  }
+  extract(view, opts) { return this.extractBatch([view], opts)[0]; }
 
   /**
    * Extract the drawing of one view.
    * opts: {R, exact, hatch: 'off'|'single'|'cross', hatchGap (tile fraction)}
    * returns {vis, hid, hatch} Float32Arrays of x0,y0,x1,y1 in tile coordinates
    */
-  extract(view, opts) {
+  lines(view, opts, DB, SB) {
     const m = this.model, e = view.m.elements, R = opts.R, P = m.pos, X = this.X, Y = this.Y, Z = this.Z, pr = view.proj;
     for (let i = 0; i < m.nV; i++) {
       const px = P[i * 3], py = P[i * 3 + 1], pz = P[i * 3 + 2];
       X[i] = e[0] * px + e[4] * py + e[8] * pz; Y[i] = e[1] * px + e[5] * py + e[9] * pz; Z[i] = e[2] * px + e[6] * py + e[10] * pz;
     }
-    const dbuf = this.render(view, R, 0);
+    const dbuf = DB.buf, dox = DB.ox, doy = DB.oy, dst = DB.stride;
 
     // 1. candidate lines in view space: feature edges + smooth contour lines
     const L = [];
@@ -168,7 +199,7 @@ export class HLR {
 
     // 2. visibility of each line: fast depth-buffer test, refined by exact ray tests
     const toTile = R / 2, eps = 1.6 / (toTile / view.h) / 4 + 2e-4;
-    const dAt = (ix, iy) => { if (ix < 0 || iy < 0 || ix >= R || iy >= R) return 1; const q = (iy * R + ix) * 4; return (dbuf[q] * 65536 + dbuf[q + 1] * 256 + dbuf[q + 2]) / 16777215; };
+    const dAt = (ix, iy) => { if (ix < 0 || iy < 0 || ix >= R || iy >= R) return 1; const q = ((doy + iy) * dst + dox + ix) * 4; return (dbuf[q] * 65536 + dbuf[q + 1] * 256 + dbuf[q + 2]) / 16777215; };
     const pt = [0, 0], inv = 1 / view.h;
     const fastVis = (x, y, z) => {
       project(pr, x, y, z, pt);
@@ -205,7 +236,7 @@ export class HLR {
       if (fast.length < ns) { fast = new Uint8Array(ns * 2); fin = new Uint8Array(ns * 2); known = new Uint8Array(ns * 2); }
       const at = (t, j) => seg[j] + (seg[j + 3] - seg[j]) * t;
       for (let s = 0; s < ns; s++) { const t = (s + .5) / ns; fast[s] = fastVis(at(t, 0), at(t, 1), at(t, 2)) ? 1 : 0; }
-      if (!opts.exact) {
+      if (!opts.exact || !bvh) {
         let s0 = 0;
         for (let s = 1; s <= ns; s++) if (s === ns || fast[s] !== fast[s0]) { emit(seg, s0 / ns, s / ns, fast[s0]); s0 = s; }
         continue;
@@ -240,8 +271,8 @@ export class HLR {
 
     // 3. optional hatching from a shading pass
     let hatch = [];
-    if (opts.hatch && opts.hatch !== 'off') {
-      const sb = this.render(view, R, 1), gap = opts.hatchGap, step = 1.6 / R;
+    if (SB) {
+      const sb = SB.buf, gap = opts.hatchGap, step = 1.6 / R;
       const sets = opts.hatch === 'cross' ? [[Math.PI / 4, .40], [-Math.PI / 4, .66]] : [[Math.PI / 4, .40]];
       for (const [ang, thr] of sets) {
         const dx = Math.cos(ang), dy = Math.sin(ang), nx = -dy, ny = dx;
@@ -251,7 +282,7 @@ export class HLR {
             const u = nx * off + dx * s, v = ny * off + dy * s;
             let inside = false;
             if (u > -1 && u < 1 && v > -1 && v < 1) {
-              const q = ((((v + 1) * toTile) | 0) * R + (((u + 1) * toTile) | 0)) * 4;
+              const q = ((SB.oy + (((v + 1) * toTile) | 0)) * SB.stride + SB.ox + (((u + 1) * toTile) | 0)) * 4;
               inside = sb[q + 1] > 128 && (1 - sb[q] / 255) > thr;
             }
             if (inside && run === -1) run = s;

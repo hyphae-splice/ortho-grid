@@ -1,54 +1,68 @@
 // Orthographic Grid Mapper: UI, render pipeline, curation and export.
 import * as THREE from 'three';
-import {buildModel, classify, SAMPLES, soupOf, readFile, isCAD} from './model.js';
-import {HLR, makeProj, frameView} from './hlr.js';
+import {buildModel, classify, SAMPLES, soupOf, readFile, isCAD, getOcct} from './model.js';
+import {makeProj, frameView} from './hlr.js';
+import {Engine} from './engine.js';
 import {baseView, upFix, describe, candidates, signature, sigDist, arrangeSmooth, byElevation, rot} from './views.js';
 import {layout, cellCenter, cellAt, drawSheet, drawTile, buildSVG} from './sheet.js';
 
+/* global __BUILD__ */
+const BUILD = typeof __BUILD__ !== 'undefined' ? __BUILD__ : '';
+const V = BUILD ? '?v=' + BUILD : '';
 const $ = id => document.getElementById(id);
 const OCCT_BASE = 'vendor/occt/';
 
 /* ---------- settings ---------- */
-const DEF = {sample: 'table', up: 'y', mode: 'unique', rows: 12, cols: 12, axR: 'X', axC: 'Y', rangeR: 360, rangeC: 360, seed: 7,
-  arrange: 'smooth', repeats: 'exact', mirror: true, angle: 'third', dims: true,
+const STYLES = {
+  reference: {ink: '#a8582a', inkHidden: '#151515', paper: '#f3f2ee', onTop: true, hidden: 'dotted', lw: 1.4, dotSize: 2.1, dotGap: 3.0},
+  mono: {ink: '#141414', inkHidden: '#141414', paper: '#ffffff', onTop: false, hidden: 'dotted', lw: 1.1, dotSize: 1.2, dotGap: 2.8},
+  redblack: {ink: '#141414', inkHidden: '#c8281e', paper: '#fbfaf6', onTop: true, hidden: 'dotted', lw: 1.3, dotSize: 1.4, dotGap: 2.4},
+  blueprint: {ink: '#f2f6ff', inkHidden: '#9fb8ff', paper: '#1f3f8c', onTop: false, hidden: 'dashed', lw: 1.1, dotSize: 1.3, dotGap: 2.6}
+};
+const STYLE_KEYS = ['ink', 'inkHidden', 'paper', 'onTop', 'hidden', 'lw', 'dotSize', 'dotGap'];
+const DEF = {sample: 'square', up: 'y', mode: 'tumble', rows: 12, cols: 12, axR: 'X', axC: 'Y', rangeR: 360, rangeC: 360, seed: 7,
+  tumble: 180, arrange: 'smooth', repeats: 'exact', mirror: true, angle: 'third', dims: true,
   proj: 'ortho', fov: 40, view: 'front', el: 0, az: 0, fit: 'uniform',
-  crease: 30, tangent: false, hidden: 'dotted', vis: 'exact', hatch: 'off', hatchGap: 3.5, lw: 1, gap: 12,
-  ink: '#141414', paper: '#ffffff', prec: '320', labels: false, exportW: '4800', bake: false};
-const KEY = 'orthogrid3';
+  crease: 30, tangent: false, vis: 'exact', hatch: 'off', hatchGap: 3.5, gap: 10, prec: '320', labels: false,
+  style: 'reference', ...STYLES.reference, exportW: '4800', bake: false};
+const KEY = 'orthogrid4', SNAP = 'orthogrid-snap';
 let S = {...DEF}, custom = null;
 try {
   const saved = JSON.parse(localStorage.getItem(KEY) || '{}');
   Object.assign(S, saved.S || {}); custom = saved.custom || null;
 } catch (e) {}
-if (S.sample === 'file') S.sample = 'table';
-if (S.mode === 'custom' && !custom) S.mode = 'unique';
+if (S.sample === 'file') S.sample = 'square';
+if (S.mode === 'custom' && !custom) S.mode = 'tumble';
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify({S, custom})); } catch (e) {} };
 
 const VIEWS = {front: [0, 0], iso: [35.264, 45], dimetric: [20, 30], top: [90, 0]};
 const MODE_DEFAULTS = {
-  unique: {rows: 12, cols: 12}, sweep: {rows: 12, cols: 12, rangeR: 360, rangeC: 360, view: 'front'},
+  tumble: {rows: 12, cols: 12}, unique: {rows: 12, cols: 12}, sweep: {rows: 12, cols: 12, rangeR: 360, rangeC: 360, view: 'front'},
   orbit: {rows: 7, cols: 12, rangeR: 180, rangeC: 360}, cube: {rows: 4, cols: 6, view: 'iso'},
   random: {rows: 8, cols: 8, view: 'front'}, eng: {hidden: 'dashed'}, custom: {}};
 const RECOMPUTE = new Set(['up', 'mode', 'rows', 'cols', 'axR', 'axC', 'rangeR', 'rangeC', 'seed', 'view', 'el', 'az', 'fit',
-  'crease', 'prec', 'tangent', 'repeats', 'mirror', 'arrange', 'angle', 'proj', 'fov', 'vis', 'hatch', 'hatchGap']);
+  'crease', 'prec', 'tangent', 'repeats', 'mirror', 'arrange', 'angle', 'proj', 'fov', 'vis', 'hatch', 'hatchGap', 'tumble']);
 const QUIET = new Set(['exportW', 'bake']);
+const ARRANGED = new Set(['unique', 'random', 'tumble']);
 
 /* ---------- state ---------- */
-let model = null, cells = [], job = 0, globalH = 1;
-const hlr = new HLR();
+let model = null, cells = [], job = 0, globalH = 1, modelSync = Promise.resolve();
+const engine = new Engine();
 const undoStack = [];
 
 /* ---------- model ---------- */
 function useModel(input) {
   model = buildModel(input);
   classify(model, S.crease, S.tangent);
-  hlr.setModel(model);
+  modelSync = engine.setModel(model);
+  // start loading the ray tracer now, so most grids can be drawn once, exact, instead of fast and then exact
+  modelSync.then(() => { if (S.vis === 'exact') engine.ensureExact(model); });
   showInfo(); syncUI(); recompute();
 }
 function loadSample() { useModel({soup: soupOf(SAMPLES[S.sample]()), name: 'Sample ' + S.sample}); }
 async function loadFile(f) {
-  setStatus(isCAD(f.name) ? 'Reading CAD geometry… (the first STEP file loads the reader, about 8 MB)' : 'Reading file…');
-  const input = await readFile(f, OCCT_BASE);
+  setStatus(isCAD(f.name) ? 'Reading CAD geometry…' : 'Reading file…');
+  const input = await readFile(f, OCCT_BASE, V);
   if (!input.soup.length) throw new Error('The file has no triangles.');
   S.sample = 'file'; $('sample').querySelector('[value=file]').hidden = false; $('sample').value = 'file';
   useModel(input);
@@ -56,10 +70,11 @@ async function loadFile(f) {
 
 /* ---------- render pipeline ---------- */
 const N = () => (S.mode === 'eng' ? 4 : S.rows * S.cols);
-const extractOpts = (R = +S.prec, exact = S.vis === 'exact') => ({R, exact, hatch: S.hatch, hatchGap: S.hatchGap / 100 * 2});
+const extractOpts = (exact, R = +S.prec) => ({R, exact, hatch: S.hatch, hatchGap: S.hatchGap / 100 * 2});
 function prepare(c, proj, up) {
   c.m = c.v.clone().multiply(up); c.proj = proj;
   frameView(model, c, S.mode === 'eng' && !c.eng.iso);
+  c.hOwn = c.h;
   return c;
 }
 function customCands() {
@@ -70,33 +85,51 @@ function customCands() {
   }
   return out;
 }
+const cols = () => (S.mode === 'eng' ? 2 : S.cols);
 function place(t, idx) {
   t.idx = idx;
   if (!t.eng) { t.r = Math.floor(idx / cols()); t.c = idx % cols(); }
   return t;
 }
-const cols = () => (S.mode === 'eng' ? 2 : S.cols);
+function setResult(t, r) { Object.assign(t, r); t.done = true; }
+/** scale a tile's drawing about its centre, after the frame was tightened */
+function rescale(t, k) {
+  if (k === 1) return;
+  for (const key of ['vis', 'hid', 'hatch']) { const a = t[key]; if (a) for (let i = 0; i < a.length; i++) a[i] *= k; }
+}
 
-function recompute() {
+async function recompute() {
   if (!model) return;
-  const my = ++job, t0 = performance.now(), n = N();
+  const my = ++job, t0 = performance.now(), n = N(), cancelled = () => my !== job;
   const proj = makeProj(S.mode === 'eng' ? 'ortho' : S.proj, S.fov), up = upFix(S.up);
   const positional = S.mode === 'eng' || S.mode === 'custom';
   const cands = S.mode === 'custom' ? customCands() : candidates(S, model);
-  if (S.mode === 'eng') cands.forEach((c, i) => c.idx = c.r * 2 + c.c);
+  if (S.mode === 'eng') cands.forEach(c => c.idx = c.r * 2 + c.c);
   cands.forEach(c => c && prepare(c, proj, up));
   globalH = 0; for (const c of cands) if (c) globalH = Math.max(globalH, c.h);
-  if (S.mode === 'eng' || S.fit === 'uniform') cands.forEach(c => { if (c) c.h = globalH; });
+  const uniform = S.mode === 'eng' || S.fit === 'uniform';
+  if (uniform) cands.forEach(c => { if (c) c.h = globalH; });
   cells = new Array(n).fill(null);
-  const dedupe = !positional && S.repeats !== 'off', thr = {exact: .08, near: .2}[S.repeats], sigs = [], opts = extractOpts();
-  let i = 0, placed = 0, skipped = 0;
-  sizeCanvas(); redraw();
-  const step = () => {
-    if (my !== job) return;
-    const until = performance.now() + 30;
-    while (i < cands.length && (positional || placed < n) && performance.now() < until) {
-      const c = cands[i++]; if (!c) continue;
-      Object.assign(c, hlr.extract(c, opts)); c.done = true;
+  sizeCanvas(); redraw(); setStatus('Drawing ' + n + ' views…');
+  await modelSync; if (cancelled()) return;
+  if (S.vis === 'exact' && !engine.exactReady(model)) {
+    await Promise.race([engine.ensureExact(model), new Promise(r => setTimeout(r, 400))]);
+    if (cancelled()) return;
+  }
+
+  // pass 1: exact if the ray tracer is ready, otherwise fast with an exact pass after; repeats are skipped in candidate order
+  const exactNow = S.vis === 'exact' && engine.exactReady(model);
+  const dedupe = !positional && S.repeats !== 'off', thr = {exact: .08, near: .2}[S.repeats], sigs = [];
+  const jobs = [], results = new Map();
+  cands.forEach((c, i) => { if (c) jobs.push(i); else results.set(i, null); });
+  let consume = 0, placed = 0, skipped = 0;
+  const full = () => !positional && placed >= n;
+  const onResult = (k, r) => {
+    results.set(jobs[k], r);
+    while (results.has(consume)) {
+      const c = cands[consume], res = results.get(consume); results.delete(consume); consume++;
+      if (!c || full()) continue;
+      setResult(c, res);
       if (dedupe) {
         c.sig = signature(c);
         if (sigs.some(o => sigDist(c.sig, o) < thr || (S.mirror && sigDist(c.sig, o, true) < thr))) { skipped++; c.vis = c.hid = c.hatch = null; continue; }
@@ -106,24 +139,54 @@ function recompute() {
       cells[idx] = place(c, idx);
       drawOne(c);
     }
-    const more = i < cands.length && (positional || placed < n);
-    $('bar').style.transform = 'scaleX(' + (more ? (positional ? i / cands.length : placed / n) : 0) + ')';
-    if (more) { setStatus('Drawing view ' + (positional ? i : placed) + ' of ' + n + (skipped ? ' · ' + skipped + ' repeats skipped' : '') + '…'); requestAnimationFrame(step); return; }
-    let arranged = '';
-    if ((S.mode === 'unique' || S.mode === 'random') && placed > 2) {
-      let list = cells.filter(Boolean);
-      list.forEach(t => { if (t.el === undefined) { const d = describe(t.v); t.el = d.el; t.az = d.az; } });
-      list = byElevation(list, S.cols);
-      if (S.arrange === 'smooth') { list.forEach(t => { if (!t.sig) t.sig = signature(t); }); list = arrangeSmooth(list, S.cols, model.syms); arranged = ' · arranged as a smooth field'; }
-      cells = new Array(n).fill(null); list.forEach((t, k) => cells[k] = place(t, k));
-    }
-    redraw();
-    const shown = cells.filter(Boolean), segs = shown.reduce((s, t) => s + (t.vis.length + t.hid.length + t.hatch.length) / 4, 0);
-    let msg = !positional && placed < n ? 'Only ' + placed + ' of ' + n + ' views are distinct for this object' : shown.length + ' views';
-    if (dedupe) msg += (placed < n ? '' : ', all distinct') + ' · ' + skipped + ' repeat' + (skipped === 1 ? '' : 's') + ' skipped';
-    setStatus(msg + arranged + ' · ' + segs.toLocaleString() + ' line segments · ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s');
+    const done = positional ? consume : placed;
+    $('bar').style.transform = 'scaleX(' + Math.min(1, done / (positional ? cands.length : n)) + ')';
+    setStatus('Drawing view ' + done + ' of ' + n + (skipped ? ' · ' + skipped + ' repeats skipped' : '') + '…');
   };
-  requestAnimationFrame(step);
+  await engine.run(jobs.map(i => cands[i]), extractOpts(exactNow), onResult, () => cancelled() || full());
+  if (cancelled()) return;
+  const accepted = cells.filter(Boolean);
+
+  // arrange as a wave / smooth field
+  let arranged = '';
+  if (ARRANGED.has(S.mode) && accepted.length > 2) {
+    let list = accepted.slice();
+    list.forEach(t => { if (t.el === undefined) { const d = describe(t.v); t.el = d.el; t.az = d.az; } });
+    list = byElevation(list, S.cols);
+    if (S.arrange === 'smooth') {
+      list.forEach(t => { if (!t.sig) t.sig = signature(t); });
+      const tumble = S.mode !== 'unique';
+      list = arrangeSmooth(list, S.cols, model.syms, 1, tumble ? {sig: 0.35, rot: 1} : {sig: 1, rot: 0.6}, tumble ? 2 : 1);
+      arranged = tumble ? ' · arranged as a wave' : ' · arranged as a smooth field';
+    }
+    cells = new Array(n).fill(null); list.forEach((t, k) => cells[k] = place(t, k));
+  }
+  // tighter scaling: size the views by the ones actually placed, not every candidate considered
+  if (uniform && S.mode !== 'eng' && accepted.length) {
+    const H = Math.max(...accepted.map(t => t.hOwn));
+    if (H > 0 && H < globalH) { const k = globalH / H; accepted.forEach(t => { rescale(t, k); t.h = H; }); globalH = H; }
+  }
+  redraw(); revealSheet();
+  const segCount = () => cells.filter(Boolean).reduce((s, t) => s + (t.vis.length + t.hid.length + t.hatch.length) / 4, 0);
+  let msg = !positional && placed < n ? 'Only ' + placed + ' of ' + n + ' views are distinct for this object' : accepted.length + ' views';
+  if (dedupe) msg += (placed < n ? '' : ', all distinct') + ' · ' + skipped + ' repeat' + (skipped === 1 ? '' : 's') + ' skipped';
+  msg += arranged;
+
+  // pass 2: load the ray tracer and redraw every view with exact hidden lines
+  if (S.vis === 'exact' && !exactNow) {
+    setStatus(msg + ' · refining hidden lines…');
+    await engine.ensureExact(model); if (cancelled()) return;
+    const list = cells.filter(Boolean); let k2 = 0;
+    await engine.run(list, extractOpts(true), (k, r) => {
+      setResult(list[k], r); drawOne(list[k]); k2++;
+      $('bar').style.transform = 'scaleX(' + k2 / list.length + ')';
+    }, cancelled);
+    if (cancelled()) return;
+    $('bar').style.transform = 'scaleX(0)';
+    redraw();
+  } else $('bar').style.transform = 'scaleX(0)';
+  setStatus(msg + ' · ' + segCount().toLocaleString() + ' line segments · ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s' + (engine.mode === 'workers' ? '' : ' · single-threaded'));
+  saveSnapshot();
 }
 
 /* ---------- drawing ---------- */
@@ -147,6 +210,20 @@ function redraw() {
 }
 function drawOne(t) { ctx.setTransform(disp.dpr, 0, 0, disp.dpr, 0, 0); drawTile(ctx, layout(disp.W, S), S, t, t.r, t.c); }
 
+/* ---------- instant first paint ---------- */
+// index.html shows the last finished sheet (or a shipped image on a first visit) until the live one is ready
+const firstPaint = $('firstPaint'), sheetWrap = document.querySelector('.sheetwrap');
+if (firstPaint && !firstPaint.hidden) sheetWrap.style.visibility = 'hidden';
+function revealSheet() { if (firstPaint && !firstPaint.hidden) { firstPaint.hidden = true; firstPaint.removeAttribute('src'); } sheetWrap.style.visibility = ''; }
+function saveSnapshot() {
+  if (S.sample === 'file') return;
+  try {
+    const c = document.createElement('canvas'); c.width = disp.W; c.height = disp.H;
+    c.getContext('2d').drawImage(canvas, 0, 0, disp.W, disp.H);
+    localStorage.setItem(SNAP, JSON.stringify({s: localStorage.getItem(KEY), img: c.toDataURL('image/webp', 0.82)}));
+  } catch (e) {}
+}
+
 /* ---------- curation: your arrangement ---------- */
 function snapshot() { return JSON.stringify({mode: S.mode, rows: S.rows, cols: S.cols, custom}); }
 function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 60) undoStack.shift(); }
@@ -158,7 +235,7 @@ function syncCustom() {
 function edit(fn) {
   if (S.mode === 'eng') return false;
   pushUndo();
-  if (S.mode !== 'custom') { S.mode = 'custom'; }
+  if (S.mode !== 'custom') S.mode = 'custom';
   fn(); syncCustom(); save(); syncUI(); redraw();
   return true;
 }
@@ -166,11 +243,11 @@ function swapCells(a, b) {
   edit(() => { const t = cells[a]; cells[a] = cells[b]; cells[b] = t; if (cells[a]) place(cells[a], a); if (cells[b]) place(cells[b], b); });
   setStatus('Swapped two views · Undo is in the Grid panel');
 }
-function setCell(i, V) {
-  const proj = makeProj(S.proj, S.fov), c = prepare({v: V.clone(), label: describe(V).label}, proj, upFix(S.up));
+async function setCell(i, V4) {
+  const proj = makeProj(S.proj, S.fov), c = prepare({v: V4.clone(), label: describe(V4).label}, proj, upFix(S.up));
   const grows = S.fit === 'uniform' && c.h > globalH * 1.001;
   if (S.fit === 'uniform' && !grows) c.h = globalH;
-  Object.assign(c, hlr.extract(c, extractOpts())); c.done = true;
+  setResult(c, await engine.extractOne(c, extractOpts(S.vis === 'exact' && engine.exactReady(model))));
   edit(() => { cells[i] = place(c, i); });
   if (grows) recompute();
 }
@@ -179,7 +256,7 @@ function autoArrange() {
   edit(() => {
     let list = cells.filter(Boolean);
     list.forEach(t => { if (!t.sig) t.sig = signature(t); const d = describe(t.v); t.el = d.el; t.az = d.az; });
-    list = arrangeSmooth(byElevation(list, S.cols), S.cols, model.syms, Date.now() % 1000);
+    list = arrangeSmooth(byElevation(list, S.cols), S.cols, model.syms, Date.now() % 1000, {sig: 0.35, rot: 1}, 2);
     cells = new Array(N()).fill(null); list.forEach((t, k) => cells[k] = place(t, k));
   });
   setStatus('Arranged your views so similar ones sit together');
@@ -191,7 +268,7 @@ function undo() {
 }
 
 /* ---------- inspector ---------- */
-const ins = {idx: -1, V: null, orig: null, pending: false, drag: null};
+const ins = {idx: -1, V: null, orig: null, pending: false, drag: null, ticket: 0};
 const icv = $('inspCanvas'), ictx = icv.getContext('2d');
 function inspSize() { return Math.max(240, Math.floor(Math.min(window.innerHeight * 0.82, window.innerWidth - (window.innerWidth > 820 ? 340 : 60), 760))); }
 function openInspector(idx) {
@@ -209,14 +286,21 @@ function openInspector(idx) {
   renderInsp('full'); icv.focus();
 }
 function closeInspector() { $('insp').hidden = true; ins.idx = -1; }
-function renderInsp(quality) {
-  const side = icv.width, view = {v: ins.V, m: ins.V.clone().multiply(upFix(S.up)), proj: makeProj(S.mode === 'eng' ? 'ortho' : S.proj, S.fov)};
-  frameView(model, view);
-  Object.assign(view, hlr.extract(view, extractOpts(quality === 'fast' ? 384 : 768, quality !== 'fast' && S.vis === 'exact'))); view.done = true;
-  const L = {cell: side, pitch: side, ox: 0, oy: 0, half: side * 0.42, pen: S.lw * side / 300, cols: 1, rows: 1, lab: 0};
+function inspView() { const v = {v: ins.V, m: ins.V.clone().multiply(upFix(S.up)), proj: makeProj(S.mode === 'eng' ? 'ortho' : S.proj, S.fov)}; frameView(model, v); return v; }
+function paintInsp(view) {
+  const side = icv.width, L = {cell: side, pitch: side, ox: 0, oy: 0, half: side * 0.42, pen: S.lw * side / 300, cols: 1, rows: 1, lab: 0};
   ictx.setTransform(1, 0, 0, 1, 0, 0); ictx.fillStyle = S.paper; ictx.fillRect(0, 0, side, side);
   drawTile(ictx, L, S, view, 0, 0, false);
   $('inspLabel').textContent = describe(ins.V).label;
+}
+async function renderInsp(quality) {
+  const view = inspView(), ticket = ++ins.ticket;
+  if (quality === 'fast') { setResult(view, engine.localHLR().extract(view, extractOpts(false, 384))); paintInsp(view); return; }
+  const exact = S.vis === 'exact';
+  if (exact && !engine.exactReady(model)) engine.ensureExact(model).then(() => { if (ticket === ins.ticket && ins.idx >= 0) renderInsp('full'); });
+  const r = await engine.extractOne(view, extractOpts(exact && engine.exactReady(model), 768));
+  if (ticket !== ins.ticket || ins.idx < 0) return;
+  setResult(view, r); paintInsp(view);
 }
 function inspRotate(R) { ins.V = R.multiply(ins.V); if (!ins.pending) { ins.pending = true; requestAnimationFrame(() => { ins.pending = false; renderInsp('fast'); }); } }
 icv.addEventListener('pointerdown', e => { ins.drag = {x: e.clientX, y: e.clientY, roll: e.shiftKey}; icv.setPointerCapture(e.pointerId); });
@@ -237,7 +321,7 @@ $('inspClose').onclick = closeInspector;
 $('inspLevel').onclick = () => { const d = describe(ins.V); ins.V = baseView(d.el, d.az); renderInsp('full'); };
 $('inspSnap').onclick = () => { const d = describe(ins.V), q = v => Math.round(v / 15) * 15; ins.V = baseView(q(d.el), q(d.az)); renderInsp('full'); };
 $('inspReset').onclick = () => { if (ins.orig) { ins.V = ins.orig.clone(); renderInsp('full'); } };
-$('inspApply').onclick = () => { setCell(ins.idx, ins.V); closeInspector(); setStatus('Placed your view · Undo is in the Grid panel'); };
+$('inspApply').onclick = () => { const i = ins.idx, V4 = ins.V.clone(); closeInspector(); setCell(i, V4).then(() => setStatus('Placed your view · Undo is in the Grid panel')); };
 $('inspRemove').onclick = () => { removeCell(ins.idx); closeInspector(); };
 const stepInsp = d => {
   const n = N(); let j = ins.idx;
@@ -265,8 +349,8 @@ canvas.addEventListener('pointermove', e => {
   if (press && !press.moved && Math.hypot(x - press.x, y - press.y) > 6 && cells[press.i] && S.mode !== 'eng') press.moved = true;
   if (press?.moved) {
     octx.setTransform(disp.dpr, 0, 0, disp.dpr, 0, 0); octx.clearRect(0, 0, disp.W, disp.H);
-    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent') || '#2448d8';
-    outline(press.i, '#888', [4, 4]); if (i >= 0 && i !== press.i) outline(i, accent.trim() || '#2448d8', []);
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#2448d8';
+    outline(press.i, '#888', [4, 4]); if (i >= 0 && i !== press.i) outline(i, accent, []);
     $('hover').textContent = i >= 0 && i !== press.i ? 'Release to swap these two views' : 'Drag onto another view to swap';
     return;
   }
@@ -301,7 +385,8 @@ async function offer(filename, data) {
 function svgNow() {
   const {svg, stats} = buildSVG(1600, S, cells, model);
   const cut = stats.before > 0 ? Math.round((1 - stats.after / stats.before) * 100) : 0;
-  $('exportNote').textContent = stats.segments.toLocaleString() + ' line pieces joined into ' + stats.paths.toLocaleString() + ' pen paths, ordered to cut pen-up travel by ' + cut + '%. Layers: 1 visible, 2 hidden, 3 hatching, 4 annotations' + (S.mode === 'eng' ? ', 5 text.' : '.');
+  $('exportNote').textContent = stats.segments.toLocaleString() + ' line pieces joined into ' + stats.paths.toLocaleString() + ' pen paths, ordered to cut pen-up travel by ' + cut + '%. Pens: ' + (S.onTop ? '1 visible, then 2 hidden' : '1 hidden, then 2 visible') +
+    '; 3 hatching; 4 annotations' + (S.mode === 'eng' ? '; 5 text.' : '.');
   $('exportNote').classList.remove('err');
   return svg;
 }
@@ -327,7 +412,8 @@ function showInfo() {
   $('info').classList.remove('err');
 }
 const OUT = {rangeR: v => v + '°', rangeC: v => v + '°', el: v => (+v).toFixed(1) + '°', az: v => (+v).toFixed(1) + '°', crease: v => v + '°',
-  lw: v => (+v).toFixed(1), gap: v => v + '%', seed: v => v, fov: v => v + '°', hatchGap: v => v + '%'};
+  lw: v => (+v).toFixed(1), gap: v => v + '%', seed: v => v, fov: v => v + '°', hatchGap: v => v + '%', tumble: v => v + '°',
+  dotSize: v => (+v).toFixed(1) + '×', dotGap: v => (+v).toFixed(1) + '×'};
 function syncUI() {
   for (const k of Object.keys(DEF)) {
     const el = $(k); if (!el) continue;
@@ -338,6 +424,7 @@ function syncUI() {
   document.querySelectorAll('[data-for]').forEach(n => n.hidden = !n.dataset.for.split(' ').includes(S.mode));
   document.querySelectorAll('[data-proj]').forEach(n => n.hidden = S.mode === 'eng' || S.proj !== n.dataset.proj);
   document.querySelectorAll('[data-hatch]').forEach(n => n.hidden = S.hatch === 'off');
+  document.querySelectorAll('[data-dots]').forEach(n => n.hidden = S.hidden !== 'dotted');
   document.querySelectorAll('[data-brep]').forEach(n => n.hidden = !model?.brep);
   $('creaseRow').hidden = !!model?.brep;
   $('mode').querySelector('[value=custom]').hidden = !custom;
@@ -347,6 +434,7 @@ function syncUI() {
   $('undo').disabled = !undoStack.length;
   $('gridNote').textContent = S.mode === 'custom' ? 'Your hand-arranged grid. Click a view to rotate or replace it, drag to swap. Arrange puts similar views side by side; Discard goes back to generated views.'
     : S.mode === 'eng' ? 'Front, top and side views line up as on a workshop drawing, with an isometric view, title block and projection symbol.'
+    : S.mode === 'tumble' ? 'The object tumbles through evenly spread orientations, none repeated, arranged so each view turns a little from its neighbours.'
     : 'Each drawing is compared with the ones already placed, so no view appears twice.';
 }
 function set(k, v) {
@@ -359,9 +447,11 @@ function set(k, v) {
   if (k === 'mode' || k === 'view') { if (VIEWS[S.view]) [S.el, S.az] = VIEWS[S.view]; }
   if (k === 'el' || k === 'az') S.view = 'custom';
   if (k === 'rows' || k === 'cols') S[k] = Math.max(1, Math.min(24, Math.round(+v) || 1));
+  if (k === 'style' && STYLES[v]) Object.assign(S, STYLES[v]);
+  else if (STYLE_KEYS.includes(k)) S.style = 'custom';
   syncUI(); save();
   if (QUIET.has(k)) return;
-  if (k === 'crease' || k === 'tangent') { classify(model, S.crease, S.tangent); recompute(); }
+  if (k === 'crease' || k === 'tangent') { classify(model, S.crease, S.tangent); modelSync = engine.setClasses(model); recompute(); }
   else if (RECOMPUTE.has(k)) recompute();
   else { sizeCanvas(); redraw(); }
 }
@@ -373,16 +463,19 @@ for (const k of Object.keys(DEF)) {
 }
 document.querySelectorAll('input[name=up]').forEach(r => r.addEventListener('change', () => set('up', r.value)));
 $('sample').addEventListener('change', e => { if (e.target.value === 'file') return; S.sample = e.target.value; save(); loadSample(); });
+// start fetching and compiling the STEP reader as soon as someone reaches for a file
+const warm = () => getOcct(OCCT_BASE, V).catch(() => {});
+for (const ev of ['pointerenter', 'focus', 'pointerdown']) $('open').addEventListener(ev, warm, {once: true});
 $('open').onclick = () => $('file').click();
 $('file').onchange = e => { const f = e.target.files[0]; if (f) loadFile(f).catch(fail); e.target.value = ''; };
 $('undo').onclick = undo;
 $('autoArrange').onclick = autoArrange;
-$('discard').onclick = () => { pushUndo(); custom = null; S.mode = 'unique'; Object.assign(S, MODE_DEFAULTS.unique); save(); syncUI(); recompute(); setStatus('Discarded your arrangement · Undo brings it back'); };
+$('discard').onclick = () => { pushUndo(); custom = null; S.mode = 'tumble'; Object.assign(S, MODE_DEFAULTS.tumble); save(); syncUI(); recompute(); setStatus('Discarded your arrangement · Undo brings it back'); };
 document.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key === 'z' && $('insp').hidden && !/INPUT|SELECT/.test(document.activeElement?.tagName)) { e.preventDefault(); undo(); } });
-function fail(e) { setStatus('Could not load that file'); $('info').textContent = e.message || String(e); $('info').classList.add('err'); }
+function fail(e) { setStatus('Could not load that file'); $('info').textContent = e.message || String(e); $('info').classList.add('err'); revealSheet(); }
 
 const stage = $('stage'); let dragDepth = 0;
-addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; stage.classList.add('dragging'); });
+addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; stage.classList.add('dragging'); warm(); });
 addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; stage.classList.remove('dragging'); } });
 addEventListener('dragover', e => e.preventDefault());
 addEventListener('drop', e => { e.preventDefault(); dragDepth = 0; stage.classList.remove('dragging'); const f = e.dataTransfer.files[0]; if (f) loadFile(f).catch(fail); });
@@ -391,4 +484,7 @@ const ro = new ResizeObserver(() => { sizeCanvas(); redraw(); }); ro.observe($('
 syncUI();
 loadSample();
 if (window.claude?.use) window.claude.use('downloads').then(d => { downloads = d; }).catch(() => {});
-window.__ortho = {get S() { return S; }, get cells() { return cells; }, get model() { return model; }, set, openInspector, swapCells, undo, autoArrange, svgNow};
+// cache the app and the STEP reader for repeat and offline visits (not available inside sandboxed frames)
+if ('serviceWorker' in navigator && window.isSecureContext && !window.claude && !/[?&]dev\b/.test(location.search))
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+window.__ortho = {get S() { return S; }, get cells() { return cells; }, get model() { return model; }, engine, set, openInspector, swapCells, undo, autoArrange, svgNow};

@@ -4,17 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Orthographic Grid Mapper</title>
+<!-- preload:start -->
+<link rel="modulepreload" href="dist/app.js?v=fe45251701">
+<link rel="modulepreload" href="dist/chunks/chunk-WVHX25KM.js">
+<link rel="modulepreload" href="dist/chunks/chunk-PLAKP5OX.js">
+<!-- preload:end -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 5l6-3 6 3v6l-6 3-6-3zM2 5l6 3 6-3M8 8v6' fill='none' stroke='%23141414' stroke-width='1.2'/%3E%3C/svg%3E">
 <style>
 /* VOICE: a precise drafting instrument: quiet chrome, the drawing does the talking.
    IDEA: a pen-plotter sheet lying on a graphite light table, one object, many views.
    PICTURE: the sheet itself: a live grid of hidden-line views you can pick up and rearrange.
-   COLOUR and TYPE: graphite surround, white paper, black ink, one cobalt accent; IBM Plex Sans (bundled).
+   COLOUR and TYPE: graphite surround, white paper, black ink, one cobalt accent; the system UI font, plain and utilitarian.
    LAYOUT: sheet fills the left, a narrow instrument panel on the right; stacks below 820px. */
-@font-face{font-family:"IBM Plex Sans";font-weight:400;font-display:swap;src:url(vendor/fonts/ibm-plex-sans-latin-400-normal.woff2) format("woff2")}
-@font-face{font-family:"IBM Plex Sans";font-weight:500;font-display:swap;src:url(vendor/fonts/ibm-plex-sans-latin-500-normal.woff2) format("woff2")}
-@font-face{font-family:"IBM Plex Sans";font-weight:600;font-display:swap;src:url(vendor/fonts/ibm-plex-sans-latin-600-normal.woff2) format("woff2")}
-@font-face{font-family:"IBM Plex Sans";font-weight:700;font-display:swap;src:url(vendor/fonts/ibm-plex-sans-latin-700-normal.woff2) format("woff2")}
 :root{color-scheme:light dark;
   --bg:light-dark(#d9dad7,#1b1c1f);--panel:light-dark(#f3f3f1,#24262a);--ink:light-dark(#18191b,#e9e9e7);
   --mute:light-dark(#62656b,#9a9da3);--line:light-dark(#c9cac6,#383b41);--field:light-dark(#fff,#1c1d21);
@@ -22,16 +23,18 @@
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 "IBM Plex Sans",system-ui,sans-serif;overflow-x:clip}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
 .app{display:grid;grid-template-columns:minmax(0,1fr) 330px;height:100vh}
 .stage{position:relative;display:flex;flex-direction:column;padding:18px 22px 14px;gap:10px;overflow:hidden}
 .top{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
-h1{margin:0;font-size:22px;line-height:1.1;font-weight:700;letter-spacing:-.01em}
+h1{margin:0;font-size:22px;line-height:1.1;font-weight:600;letter-spacing:-.01em}
 .status{color:var(--mute);font-size:13px;font-variant-numeric:tabular-nums}
 .board{position:relative;flex:1;display:grid;place-items:center;min-height:300px}
 .sheetwrap{position:relative;line-height:0}
 canvas#sheet{display:block;background:#fff;box-shadow:0 1px 0 rgba(0,0,0,.08),0 18px 40px -18px rgba(0,0,0,.45);border-radius:2px;cursor:pointer;touch-action:none}
 canvas#overlay{position:absolute;inset:0;pointer-events:none}
+.board>*{grid-area:1/1}
+#firstPaint{max-width:100%;max-height:calc(100vh - 150px);box-shadow:0 1px 0 rgba(0,0,0,.08),0 18px 40px -18px rgba(0,0,0,.45);border-radius:2px}
 .hover{min-height:20px;font-size:13px;color:var(--mute);font-variant-numeric:tabular-nums}
 .drop{position:absolute;inset:8px;border:2px dashed var(--accent);border-radius:8px;display:none;place-items:center;font-weight:600;font-size:18px;color:var(--accent);background:color-mix(in srgb,var(--bg) 82%,transparent);z-index:5}
 .dragging .drop{display:grid}
@@ -47,6 +50,7 @@ select,input[type=number]{font:inherit;font-size:16px;color:var(--ink);backgroun
 input[type=range]{width:100%;accent-color:var(--accent);min-height:28px}
 input[type=color]{width:100%;height:36px;border:1px solid var(--line);border-radius:6px;background:var(--field);padding:2px}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.pair.three{grid-template-columns:1fr 1fr 1fr}
 .pair label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
 .seg{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
 .seg label{flex:1;text-align:center;cursor:pointer;font-size:13px;color:var(--ink);padding:8px 0;min-height:36px}
@@ -93,7 +97,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
   <section class="stage" id="stage">
     <div class="bar" id="bar"></div>
     <div class="top"><h1>Orthographic grid</h1><span class="status" id="status" role="status">Loading…</span></div>
-    <div class="board" id="board"><div class="sheetwrap"><canvas id="sheet" width="600" height="600" aria-label="Grid of views of the model. Click a view to inspect it, drag it onto another to swap."></canvas><canvas id="overlay"></canvas></div></div>
+    <div class="board" id="board"><img id="firstPaint" alt="" hidden><div class="sheetwrap"><canvas id="sheet" width="600" height="600" aria-label="Grid of views of the model. Click a view to inspect it, drag it onto another to swap."></canvas><canvas id="overlay"></canvas></div></div>
     <div class="hover" id="hover">Click a view to inspect and rotate it · drag one view onto another to swap them · drop a CAD file anywhere</div>
     <div class="drop">Drop to load: STEP, IGES, STL, OBJ, PLY, GLB</div>
   </section>
@@ -104,7 +108,8 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
       <div class="btns">
         <button class="primary" id="open" type="button">Open CAD file</button>
         <select id="sample" aria-label="Sample model">
-          <option value="table">Sample: table</option>
+          <option value="square">Sample: square table</option>
+          <option value="table">Sample: long table</option>
           <option value="chair">Sample: chair</option>
           <option value="stool">Sample: stool</option>
           <option value="bracket">Sample: bracket</option>
@@ -123,7 +128,8 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
     <fieldset>
       <legend>Grid</legend>
       <label class="row two">Mapping<select id="mode">
-        <option value="unique">Unique viewpoints (evenly spread)</option>
+        <option value="tumble">Tumbling orientations (wave)</option>
+        <option value="unique">Unique viewpoints, kept upright</option>
         <option value="sweep">Two-axis rotation sweep</option>
         <option value="orbit">Camera orbit (azimuth × elevation)</option>
         <option value="cube">24 right-angle orientations</option>
@@ -131,7 +137,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
         <option value="eng">Engineering sheet (multiview)</option>
         <option value="custom" hidden>Your arrangement</option>
       </select></label>
-      <div class="pair" data-for="unique sweep orbit cube random custom">
+      <div class="pair" data-for="tumble unique sweep orbit cube random custom">
         <label>Rows<input type="number" id="rows" min="1" max="24" step="1" value="12"></label>
         <label>Columns<input type="number" id="cols" min="1" max="24" step="1" value="12"></label>
       </div>
@@ -141,17 +147,18 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
       </div>
       <label class="row" data-for="sweep orbit"><span id="rangeRLabel">Row range</span><input type="range" id="rangeR" min="0" max="360" step="5" value="360"><output id="rangeRo"></output></label>
       <label class="row" data-for="sweep orbit"><span id="rangeCLabel">Column range</span><input type="range" id="rangeC" min="0" max="360" step="5" value="360"><output id="rangeCo"></output></label>
-      <label class="row" data-for="random">Seed<input type="range" id="seed" min="1" max="999" step="1" value="7"><output id="seedo"></output></label>
-      <label class="row two" data-for="unique random">Arrangement<select id="arrange">
-        <option value="smooth">Smooth field (similar views side by side)</option>
+      <label class="row" data-for="tumble">Tumble range<input type="range" id="tumble" min="30" max="180" step="5" value="180"><output id="tumbleo"></output></label>
+      <label class="row" data-for="random tumble">Seed<input type="range" id="seed" min="1" max="999" step="1" value="7"><output id="seedo"></output></label>
+      <label class="row two" data-for="tumble unique random">Arrangement<select id="arrange">
+        <option value="smooth">Wave (each view turns a little from its neighbours)</option>
         <option value="elevation">By elevation, top to bottom</option>
       </select></label>
-      <label class="row two" data-for="unique sweep orbit cube random">Repeats<select id="repeats">
+      <label class="row two" data-for="tumble unique sweep orbit cube random">Repeats<select id="repeats">
         <option value="exact">Skip identical views</option>
         <option value="near">Skip near-identical views</option>
         <option value="off">Allow repeats</option>
       </select></label>
-      <label class="check" data-for="unique sweep orbit cube random"><input type="checkbox" id="mirror">Mirror images count as repeats</label>
+      <label class="check" data-for="tumble unique sweep orbit cube random"><input type="checkbox" id="mirror">Mirror images count as repeats</label>
       <label class="row two" data-for="eng">Projection angle<select id="angle">
         <option value="third">Third angle (US, Canada, Australia)</option>
         <option value="first">First angle (ISO, Europe)</option>
@@ -167,7 +174,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 
     <fieldset>
       <legend>View</legend>
-      <label class="row two" data-for="unique sweep orbit cube random custom">Projection<select id="proj">
+      <label class="row two" data-for="tumble unique sweep orbit cube random custom">Projection<select id="proj">
         <option value="ortho">Orthographic</option>
         <option value="cabinet">Oblique, cabinet (half depth)</option>
         <option value="cavalier">Oblique, cavalier (full depth)</option>
@@ -183,10 +190,30 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
       </select></label>
       <label class="row" data-for="sweep cube random">Elevation<input type="range" id="el" min="-90" max="90" step="0.5" value="0"><output id="elo"></output></label>
       <label class="row" data-for="sweep cube random">Azimuth<input type="range" id="az" min="-180" max="180" step="0.5" value="0"><output id="azo"></output></label>
-      <label class="row two" data-for="unique sweep orbit cube random custom">Scale<select id="fit">
+      <label class="row two" data-for="tumble unique sweep orbit cube random custom">Scale<select id="fit">
         <option value="uniform">Same scale in every view</option>
         <option value="tile">Fill each view</option>
       </select></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Pens</legend>
+      <label class="row two">Style<select id="style">
+        <option value="reference">Copper lines, black dots</option>
+        <option value="mono">Black ink</option>
+        <option value="redblack">Black lines, red dots</option>
+        <option value="blueprint">Blueprint</option>
+        <option value="custom" hidden>Custom</option>
+      </select></label>
+      <div class="pair three">
+        <label>Visible pen<input type="color" id="ink" value="#a8582a"></label>
+        <label>Hidden pen<input type="color" id="inkHidden" value="#151515"></label>
+        <label>Paper<input type="color" id="paper" value="#f3f2ee"></label>
+      </div>
+      <label class="check"><input type="checkbox" id="onTop">Plot hidden lines last, on top of visible ones</label>
+      <label class="row">Pen width<input type="range" id="lw" min="0.3" max="3" step="0.1" value="1.4"><output id="lwo"></output></label>
+      <label class="row" data-dots>Dot size<input type="range" id="dotSize" min="0.6" max="3.5" step="0.1" value="2.1"><output id="dotSizeo"></output></label>
+      <label class="row" data-dots>Dot spacing<input type="range" id="dotGap" min="1.2" max="6" step="0.1" value="3"><output id="dotGapo"></output></label>
     </fieldset>
 
     <fieldset>
@@ -208,18 +235,14 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
         <option value="cross">Cross-hatching</option>
       </select></label>
       <label class="row" data-hatch>Hatch spacing<input type="range" id="hatchGap" min="1.5" max="8" step="0.5" value="3.5"><output id="hatchGapo"></output></label>
-      <label class="row">Pen width<input type="range" id="lw" min="0.3" max="3" step="0.1" value="1"><output id="lwo"></output></label>
-      <label class="row" data-for="unique sweep orbit cube random custom">Spacing<input type="range" id="gap" min="0" max="45" step="1" value="12"><output id="gapo"></output></label>
-      <div class="pair">
-        <label>Ink<input type="color" id="ink" value="#141414"></label>
-        <label>Paper<input type="color" id="paper" value="#ffffff"></label>
-      </div>
+      <label class="row" data-for="tumble unique sweep orbit cube random custom">Spacing<input type="range" id="gap" min="0" max="45" step="1" value="10"><output id="gapo"></output></label>
+
       <label class="row two">Precision<select id="prec">
         <option value="192">Draft</option>
         <option value="320" selected>Fine</option>
         <option value="512">Very fine</option>
       </select></label>
-      <label class="check" data-for="unique sweep orbit cube random custom"><input type="checkbox" id="labels">Print angles under each view</label>
+      <label class="check" data-for="tumble unique sweep orbit cube random custom"><input type="checkbox" id="labels">Print angles under each view</label>
     </fieldset>
 
     <fieldset>
@@ -235,7 +258,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
       </div>
       <button id="copy" type="button">Copy SVG to clipboard</button>
       <label class="check"><input type="checkbox" id="bake">Plot dashes and dots as real pen strokes</label>
-      <div class="note" id="exportNote">The SVG is ready for a pen plotter: lines are joined into continuous paths, ordered to cut pen-up travel, and split into numbered layers (visible, hidden, hatching, annotations) for AxiDraw or Inkscape.</div>
+      <div class="note" id="exportNote">The SVG is ready for a pen plotter: one layer per pen in plotting order, lines joined into continuous paths and ordered to cut pen-up travel. Works with AxiDraw and Inkscape.</div>
     </fieldset>
   </aside>
 </div>
@@ -266,6 +289,20 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
   </div>
 </div>
 
-<script type="module" src="src/app.js"></script>
+<script>
+/* instant first paint: the last finished sheet, or the shipped default sheet on a first visit */
+(function () { try {
+  var s = localStorage.getItem('orthogrid4'), p = JSON.parse(localStorage.getItem('orthogrid-snap') || 'null'), i = document.getElementById('firstPaint');
+  i.onerror = function () { i.hidden = true; };
+  if (p && s && p.s === s) { i.src = p.img; i.hidden = false; }
+  else if (!s) { i.src = 'assets/first-paint.webp'; i.hidden = false; }
+} catch (e) {} })();
+</script>
+<!-- build:start -->
+<script>
+/* ?dev loads the unbundled sources (no background workers: they can't use the import map) */
+document.write('<script type="module" src="' + (/[?&]dev\b/.test(location.search) ? 'src/app.js' : 'dist/app.js?v=fe45251701') + '"><\/script>');
+</script>
+<!-- build:end -->
 </body>
 </html>
